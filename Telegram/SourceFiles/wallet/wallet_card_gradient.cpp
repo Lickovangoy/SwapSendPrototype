@@ -26,6 +26,12 @@ constexpr auto kSweep = std::array<QRgb, 24>{
 	0x098cff, 0x0483ff, 0x027eff, 0x057efe, 0x0980ff, 0x0c82ff,
 	0x1083fe, 0x178efe, 0x1b9afe, 0x1a96fe, 0x1488ff, 0x0d7dff,
 };
+constexpr auto kUsdtSweep = std::array<QRgb, 24>{
+	0x048d7f, 0x028477, 0x028174, 0x028578, 0x048c7e, 0x069586,
+	0x08a08f, 0x0bb29f, 0x0fc2ae, 0x0fc4af, 0x0bbba7, 0x07b29f,
+	0x05a997, 0x029f8e, 0x01998a, 0x03998a, 0x059c8c, 0x069e8d,
+	0x089f8e, 0x0cab99, 0x0eb9a5, 0x0db4a1, 0x0aa593, 0x079889,
+};
 constexpr auto kQrPlateAngle = 119.72;
 constexpr auto kQrPlateFrom = 0.0799;
 constexpr auto kQrPlateTill = 0.922;
@@ -71,7 +77,8 @@ void RenderField(
 		QImage &field,
 		QSize cells,
 		QPoint center,
-		float64 angle) {
+		float64 angle,
+		bool usdt) {
 	if (field.size() != cells) {
 		field = QImage(cells, QImage::Format_ARGB32_Premultiplied);
 	}
@@ -82,11 +89,12 @@ void RenderField(
 		start += 360.;
 	}
 	auto sweep = QConicalGradient(QPointF(center), start);
+	const auto &palette = usdt ? kUsdtSweep : kSweep;
 	for (auto i = 0; i != int(kSweep.size()); ++i) {
 		const auto at = i ? (1. - i * kSweepStep / 360.) : 0.;
-		sweep.setColorAt(at, QColor(kSweep[i]));
+		sweep.setColorAt(at, QColor(palette[i]));
 	}
-	sweep.setColorAt(1., QColor(kSweep[0]));
+	sweep.setColorAt(1., QColor(palette[0]));
 	p.setCompositionMode(QPainter::CompositionMode_Source);
 	p.fillRect(field.rect(), sweep);
 	p.setCompositionMode(QPainter::CompositionMode_SourceOver);
@@ -94,7 +102,7 @@ void RenderField(
 		QPointF(center),
 		st::walletCardSoftness / float64(st::walletCardFieldStep));
 	for (const auto &stop : kSoftness) {
-		auto color = CardCenterColor();
+		auto color = usdt ? QColor(5, 156, 139) : CardCenterColor();
 		color.setAlphaF(stop.alpha);
 		soft.setColorAt(stop.at, color);
 	}
@@ -106,7 +114,8 @@ void RenderBackground(
 		QImage &field,
 		QSize size,
 		int ratio,
-		float64 angle) {
+		float64 angle,
+		bool usdt) {
 	const auto step = st::walletCardFieldStep * ratio;
 	const auto anchor = QPoint(size.width() / 2, size.height() / 2);
 	const auto before = QPoint(
@@ -115,7 +124,7 @@ void RenderBackground(
 	const auto cells = QSize(
 		before.x() + CellsTill(size.width() - anchor.x(), step),
 		before.y() + CellsTill(size.height() - anchor.y(), step));
-	RenderField(field, cells, before, angle);
+	RenderField(field, cells, before, angle, usdt);
 	auto brush = QBrush(field);
 	brush.setTransform(QTransform::fromTranslate(
 		anchor.x() - before.x() * step,
@@ -205,7 +214,11 @@ void TintImage(QImage &image, const std::vector<QRgb> &ramp) {
 
 } // namespace
 
-void CardBackground::paint(QPainter &p, const QRect &card, float64 angle) {
+void CardBackground::paint(
+		QPainter &p,
+		const QRect &card,
+		float64 angle,
+		bool usdt) {
 	if (card.isEmpty()) {
 		return;
 	}
@@ -214,6 +227,7 @@ void CardBackground::paint(QPainter &p, const QRect &card, float64 angle) {
 	if (_image.isNull()
 		|| _ratio != ratio
 		|| _angle != angle
+		|| _usdt != usdt
 		|| _image.width() < device.width() + 2
 		|| _image.height() < device.height() + 2) {
 		const auto drawn = (_ratio == ratio) ? _drawn : QSize();
@@ -223,7 +237,9 @@ void CardBackground::paint(QPainter &p, const QRect &card, float64 angle) {
 			_field,
 			covered * ratio + QSize(2, 2),
 			ratio,
-			angle);
+			angle,
+			usdt);
+		_usdt = usdt;
 		if (_tint) {
 			TintImage(_image, _tintRamp);
 		}

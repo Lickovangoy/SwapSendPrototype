@@ -1747,7 +1747,8 @@ void Element::refreshMedia(Element *replacing) {
 			}
 		}
 		_media = media->createView(this, replacing);
-	} else if (item->Has<HistoryServiceGramTransfer>()) {
+	} else if (item->Has<HistoryServiceGramTransfer>()
+		|| item->Has<HistoryServiceUsdtTransfer>()) {
 		_media = CreateGramTransferMedia(this, replacing);
 	} else if (item->showSimilarChannels()) {
 		_media = std::make_unique<SimilarChannels>(this);

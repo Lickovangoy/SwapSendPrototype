@@ -88,7 +88,10 @@ struct State {
 	}
 
 	Api api;
-	base::flat_set<QString> receipts;
+	PendingLists<Activity> pendingActivity;
+	QString activityAccount;
+	std::vector<Activity> activity;
+	crl::time activityAt = 0;
 	PendingLists<ChartPoint> pendingCharts;
 	PendingLists<TokenSearchResult> pendingSearches;
 	PendingLists<TokenBalance> pendingBalances;
@@ -1167,20 +1170,32 @@ void ResolveTicker(
 	});
 }
 
-bool TakeReceipt(not_null<Main::Session*> session, const QString &id) {
-	return Lookup(session).receipts.emplace(id).second;
-}
-
 // Token actions share the wallet's v3 transport and account lifetime.
 void RequestActivity(
 		not_null<Main::Session*> session,
-		Fn<void(std::vector<Activity>)> done) {
+		Fn<void(std::vector<Activity>)> done,
+		bool fresh) {
 	const auto account = session->wallet().addressFriendly(true);
 	if (account.isEmpty()) {
 		return;
 	}
 	const auto weak = base::make_weak(session.get());
-	Lookup(session).api.request({
+	auto &state = Lookup(session);
+	if (!fresh && state.activityAccount == account && crl::now() - state.activityAt < 1400) {
+		done(state.activity);
+		return;
+	}
+	auto &waiting = state.pendingActivity[account];
+	waiting.push_back(std::move(done));
+	if (waiting.size() > 1) {
+		return;
+	}
+	const auto abandon = [=] {
+		if (const auto strong = weak.get()) {
+			Lookup(strong).pendingActivity.remove(account);
+		}
+	};
+	state.api.request({
 		.post = false,
 		.endpoint = u"/api/v3/actions"_q,
 		.query = u"account="_q + Gram::ApiDetails::PercentEncoded(account)
@@ -1188,11 +1203,13 @@ void RequestActivity(
 	}, [=](const QByteArray &json) {
 		const auto strong = weak.get();
 		if (!strong || strong->wallet().addressFriendly(true) != account) {
+			abandon();
 			return;
 		}
 		const auto root = QJsonDocument::fromJson(json).object();
 		const auto entries = root.value(u"actions"_q);
 		if (!entries.isArray()) {
+			abandon();
 			return;
 		}
 		const auto metadata = root.value(u"metadata"_q).toObject();
@@ -1300,21 +1317,28 @@ void RequestActivity(
 				list.push_back(std::move(row));
 			}
 		}
-		done(std::move(list));
-	}, [](const Gram::ApiError &) {});
+		auto &cache = Lookup(strong);
+		cache.activityAccount = account;
+		cache.activityAt = crl::now();
+		cache.activity = list;
+		Deliver(cache.pendingActivity, account, std::move(list));
+	}, [=](const Gram::ApiError &) { abandon(); });
 }
 
 void RequestBalances(
 		not_null<Main::Session*> session,
 		Fn<void(std::vector<TokenBalance>)> done,
-		bool needPrices) {
+		bool needPrices,
+		bool usdtOnly) {
 	const auto owner = session->wallet().address();
 	if (!owner || owner->isEmpty()) {
 		done({});
 		return;
 	}
 	auto &state = Lookup(session);
-	auto key = *owner + (needPrices ? u":usd"_q : u":raw"_q);
+	const auto key = *owner + (usdtOnly
+		? u":usdt"_q
+		: needPrices ? u":usd"_q : u":raw"_q);
 	auto &waiting = state.pendingBalances[key];
 	waiting.push_back(std::move(done));
 	if (waiting.size() > 1) {
@@ -1354,6 +1378,9 @@ void RequestBalances(
 			const auto object = entry.toObject();
 			const auto master = NormalizeAddress(
 				object.value(u"jetton"_q).toString());
+			if (usdtOnly && master != QString::fromLatin1(kUsdtMaster)) {
+				continue;
+			}
 			const auto units = object.value(u"balance"_q).toString();
 			if (master.isEmpty() || units.isEmpty() || units == u"0"_q) {
 				continue;
@@ -1365,6 +1392,12 @@ void RequestBalances(
 					object.value(u"address"_q).toString()),
 				.balanceUnits = units,
 			};
+			if (usdtOnly) {
+				balance.meta.symbol = u"USDT"_q;
+				balance.meta.decimals = 6;
+				complete({ std::move(balance) });
+				return;
+			}
 			// toncenter's own metadata, used until the market answers.
 			const auto raw = object.value(u"jetton"_q).toString();
 			const auto info = metadata.value(raw).toObject()

@@ -123,12 +123,12 @@ constexpr auto kTransitionDuration = std::max({
 	kBurstDuration,
 });
 
-[[nodiscard]] QColor CardTickerFg() {
-	return QColor(0x0f, 0xdd, 0xff);
+[[nodiscard]] QColor CardTickerFg(bool usdt = false) {
+	return usdt ? QColor(0xa0, 0xff, 0xf0) : QColor(0x0f, 0xdd, 0xff);
 }
 
-[[nodiscard]] QColor CardAddressFg() {
-	return QColor(0x00, 0x5e, 0xda);
+[[nodiscard]] QColor CardAddressFg(bool usdt) {
+	return usdt ? QColor(0x00, 0x75, 0x69) : QColor(0x00, 0x5e, 0xda);
 }
 
 [[nodiscard]] QColor SentBadgeBg() {
@@ -148,6 +148,7 @@ constexpr auto kTransitionDuration = std::max({
 
 struct GramTransferAction {
 	FullMsgId itemId;
+	QString usdt;
 	int64 amount = 0;
 	QString address;
 	QString transactionId;
@@ -434,6 +435,7 @@ private:
 	void validateReveal(crl::time now) const;
 	void validateMark() const;
 	[[nodiscard]] QRect markPaintRect() const;
+	void startUsdtReceipt(crl::time now) const;
 	void validateClock(crl::time now) const;
 	void validateLoop(crl::time now, bool paused) const;
 	void advanceLoop(crl::time now) const;
@@ -525,6 +527,14 @@ private:
 
 [[nodiscard]] GramTransferAction SnapshotGramTransfer(
 		not_null<HistoryItem*> item) {
+	if (const auto usdt = item->Get<HistoryServiceUsdtTransfer>()) {
+		return {
+			.itemId = item->fullId(),
+			.usdt = usdt->amount,
+			.address = usdt->peerAddress,
+			.outgoing = item->out(),
+		};
+	}
 	const auto transfer = item->Get<HistoryServiceGramTransfer>();
 	if (!transfer) {
 		return {};
@@ -722,6 +732,18 @@ private:
 			tr::now,
 			lt_count,
 			std::abs(value / float64(Ui::kNanosInOne))),
+	};
+}
+
+[[nodiscard]] Wallet::AmountParts CardAmount(const GramTransferAction &action) {
+	if (action.usdt.isEmpty()) {
+		return SignedAmount(action.amount, action.outgoing);
+	}
+	const auto dot = action.usdt.indexOf(QChar('.'));
+	return {
+		.whole = (action.outgoing ? QChar(0x2212) : QChar('+')) + action.usdt.left(dot),
+		.fraction = (dot < 0) ? QString() : action.usdt.mid(dot),
+		.ticker = u"USDT"_q,
 	};
 }
 
@@ -1018,7 +1040,7 @@ GramTransferCardPart::GramTransferCardPart(
 }))
 , _amount(
 	CardAmountStyle(),
-	SignedAmount(_origin.action.amount, _origin.action.outgoing))
+	CardAmount(_origin.action))
 , _address(FriendlyAddress(_origin.action.address))
 , _identity(
 	Ui::Text::Upper(
@@ -1028,7 +1050,9 @@ GramTransferCardPart::GramTransferCardPart(
 			!_address.isEmpty())))
 , _ribbonTextWidth(_origin.action.outgoing ? OutgoingRibbonTextWidth() : 0) {
 	adopt(std::move(handover));
-	watchRead();
+	if (_origin.action.usdt.isEmpty()) {
+		watchRead();
+	}
 }
 
 GramTransferHandover GramTransferCardPart::takeHandover() {
@@ -1153,7 +1177,7 @@ void GramTransferCardPart::validateRead(
 		read.angle = _angle->value(frame);
 		_transition->glare.tick(read.started, kGlareDuration, kGlareTimeout);
 		_transition->started = read.started + kReadRollDuration;
-		_markStarted = true;
+		_markStarted = _origin.action.usdt.isEmpty();
 		animateTransition();
 	}
 	// As a paused sending wait does, a paused read gives both diamond plays up.
@@ -1440,7 +1464,9 @@ void GramTransferCardPart::validateMark() const {
 	if (_mark) {
 		return;
 	}
-	_mark = MakeCardMark(u"gram_white"_q);
+	_mark = MakeCardMark(_origin.action.usdt.isEmpty()
+		? u"gram_white"_q
+		: u"usdt_gem"_q);
 	if (const auto view = _origin.view.get()) {
 		view->history()->owner().registerHeavyViewPart(view);
 	}
@@ -1476,12 +1502,43 @@ bool GramTransferCardPart::looping() const {
 bool GramTransferCardPart::waitingForLoop(crl::time now) const {
 	return !_transition
 		&& !sending()
-		&& looping()
+		&& _clock
+		&& (looping() || (!_origin.action.usdt.isEmpty() && !anim::Disabled()))
 		&& (now < _clock->settleAt);
 }
 
 bool GramTransferCardPart::sendingLook(crl::time now) const {
 	return _layout.sending || waitingForLoop(now);
+}
+
+void GramTransferCardPart::startUsdtReceipt(crl::time now) const {
+	const auto view = _origin.view.get();
+	if (!view || view->data()->mainView() != view || _clock || _transition) {
+		return;
+	}
+	const auto transfer = view->data()->Get<HistoryServiceUsdtTransfer>();
+	if (!transfer || !transfer->animate || !_mark->valid()) {
+		return;
+	}
+	// Consume only on the actual chat paint. A pre-layout or a replaced
+	// element must not spend the message's single animation.
+	transfer->animate = false;
+	_heavyPending = true;
+	if (!_origin.action.outgoing) {
+		_transition = std::make_unique<CardTransition>();
+		_transition->read.emplace();
+		return;
+	}
+	// A finalized jetton receipt has no MTProto sending flag. Give the
+	// normal Gram clock one gem cycle, then let validateReveal settle it.
+	_clock = std::make_unique<SendingClock>();
+	_clock->started = now;
+	_clock->angle = _angle->value(now);
+	const auto rate = _mark->frameRate();
+	_clock->settleAt = now + ((rate > 0. && _mark->framesCount() > 1)
+		? crl::time(std::ceil(1000. * _mark->framesCount() / rate))
+		: crl::time(2000));
+	attachClock();
 }
 
 void GramTransferCardPart::validateClock(crl::time now) const {
@@ -1540,16 +1597,20 @@ void GramTransferCardPart::validateLoop(
 	if (paused) {
 		clock.loopStarted = 0;
 	} else if (!clock.loopStarted
-		&& sending()
+		&& (sending() || !_origin.action.usdt.isEmpty())
 		&& clock.animation.animating()) {
 		clock.loopStarted = now;
 		clock.loop = 0;
 		_markStarted = true;
 		if (!clock.spare) {
-			clock.spare = MakeCardMark(u"gram_white"_q);
+			clock.spare = MakeCardMark(_origin.action.usdt.isEmpty()
+				? u"gram_white"_q
+				: u"usdt_gem"_q);
 		}
 		if (!clock.fast) {
-			clock.fast = MakeCardMark(u"gram_white_fast"_q);
+			clock.fast = MakeCardMark(_origin.action.usdt.isEmpty()
+				? u"gram_white_fast"_q
+				: u"usdt_gem"_q);
 		}
 	}
 	advanceLoop(now);
@@ -1693,7 +1754,7 @@ void GramTransferCardPart::paintGlareBorder(
 			.border = 1.,
 			.background = 0.,
 		},
-		CardTickerFg());
+		CardTickerFg(!_origin.action.usdt.isEmpty()));
 }
 
 void GramTransferCardPart::validateAngle(
@@ -1747,7 +1808,7 @@ void GramTransferCardPart::paintSendingClock(
 		CardClockStyle(),
 		_layout.clockCenter,
 		pose,
-		CardTickerFg(),
+		CardTickerFg(!_origin.action.usdt.isEmpty()),
 		1.);
 }
 
@@ -1772,7 +1833,7 @@ void GramTransferCardPart::paintReveal(
 		kRevealColorDelay,
 		kRevealColorDuration);
 	const auto color = anim::color(
-		CardTickerFg(),
+		CardTickerFg(!_origin.action.usdt.isEmpty()),
 		_layout.badgeBg,
 		1. - (1. - c) * (1. - c));
 	const auto outer = st::walletChatCardClockSize / 2.;
@@ -1849,6 +1910,10 @@ void GramTransferCardPart::draw(
 		_transition = nullptr;
 	}
 	validateAngle(p, owner, context);
+	if (!_origin.action.usdt.isEmpty() && !context.paused && !anim::Disabled()) {
+		validateMark();
+		startUsdtReceipt(now);
+	}
 	validateRead(now, frame, paused);
 	// WHY: a card relaid out as settled keeps its clock until this paint,
 	// so a stale paint shows the live pose and the reveal starts from it
@@ -1872,10 +1937,12 @@ void GramTransferCardPart::draw(
 	clip.addRoundedRect(outer, radius, radius);
 	p.setClipPath(clip, Qt::IntersectClip);
 	const auto sweep = this->sweep(now, frame, still);
-	(sweep.own ? *sweep.own : _angle->background()).paint(
+	const auto usdt = !_origin.action.usdt.isEmpty();
+	(sweep.own ? *sweep.own : _angle->background(usdt)).paint(
 		p,
 		_layout.card,
-		sweep.angle);
+		sweep.angle,
+		usdt);
 	p.translate(_layout.card.topLeft());
 	const auto cardWidth = _layout.card.width();
 	const auto pass = glarePass(now);
@@ -1923,7 +1990,7 @@ void GramTransferCardPart::draw(
 		_layout.amountTop);
 	const auto amountColors = Wallet::AmountColors{
 		.digits = st::activeButtonFg->c,
-		.ticker = CardTickerFg(),
+		.ticker = CardTickerFg(usdt),
 	};
 	if (rolling(now)) {
 		const auto &read = *_transition->read;
@@ -1937,7 +2004,7 @@ void GramTransferCardPart::draw(
 	} else {
 		_amount.paint(p, amountTopLeft, amountColors);
 	}
-	p.setPen(CardTickerFg());
+	p.setPen(amountColors.ticker);
 	p.setFont(st::walletCardNameFont);
 	p.drawText(
 		(cardWidth - st::walletCardNameFont->width(_layout.identity)) / 2,
@@ -1950,13 +2017,13 @@ void GramTransferCardPart::draw(
 			QPointF(pass->from, 0),
 			QPointF(pass->till, 0));
 		gradient.setStops({
-			{ 0., CardAddressFg() },
-			{ 0.5, CardTickerFg() },
-			{ 1., CardAddressFg() },
+			{ 0., CardAddressFg(usdt) },
+			{ 0.5, amountColors.ticker },
+			{ 1., CardAddressFg(usdt) },
 		});
 		p.setPen(QPen(QBrush(gradient), 0));
 	} else {
-		p.setPen(CardAddressFg());
+		p.setPen(CardAddressFg(usdt));
 	}
 	p.setFont(addressFont);
 	auto top = _layout.addressTop;
@@ -1987,7 +2054,7 @@ TextState GramTransferCardPart::textState(
 		QPoint point,
 		StateRequest request,
 		int outerWidth) const {
-	if (_layout.card.contains(point)) {
+	if (_origin.action.usdt.isEmpty() && _layout.card.contains(point)) {
 		auto result = TextState();
 		result.link = _detailsLink;
 		return result;
@@ -2305,7 +2372,7 @@ std::unique_ptr<Media> CreateGramTransferMedia(
 				Fn<void(std::unique_ptr<MediaGenericPart>)> push) {
 			const auto item = parent->data();
 			const auto transfer = item->Get<HistoryServiceGramTransfer>();
-			if (!transfer) {
+			if (!transfer && !item->Has<HistoryServiceUsdtTransfer>()) {
 				return;
 			}
 			const auto origin = GramTransferOrigin{
@@ -2334,7 +2401,7 @@ std::unique_ptr<Media> CreateGramTransferMedia(
 			push(std::make_unique<GramTransferCardPart>(
 				origin,
 				std::move(handover)));
-			if (transfer->commentEncrypted || !transfer->comment.isEmpty()) {
+			if (transfer && (transfer->commentEncrypted || !transfer->comment.isEmpty())) {
 				auto details = ResolveGramTransfer(
 					origin.session.get(),
 					origin.action);

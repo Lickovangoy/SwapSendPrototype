@@ -41,6 +41,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 #include "data/data_user.h"
 #include "dialogs/ui/dialogs_pill.h"
+#include "history/history_item.h"
+#include "history/history_item_components.h"
+#include "history/history_item_helpers.h"
+#include "ui/widgets/menu/menu_common.h"
+#include "ui/widgets/menu/menu_action.h"
 #include "history/history.h"
 #include "info/channel_statistics/boosts/giveaway/boost_badge.h" // InfiniteRadialAnimationWidget.
 #include "info/channel_statistics/earn/earn_icons.h"
@@ -7634,16 +7639,122 @@ void SetupRecipientTitle(
 	}, title->lifetime());
 }
 
-void ShowActivityReceipt(
-	std::shared_ptr<Main::SessionShow> show,
-	const Tokens::Activity &action,
-	const QString &label,
-	const QString &text);
+void AddAssetAction(
+		not_null<Ui::PopupMenu*> menu,
+		bool usdt,
+		bool selected,
+		Fn<void()> callback) {
+	auto item = base::make_unique_q<Ui::Menu::Action>(
+		menu->menu(),
+		st::menuWithIcons,
+		Ui::Menu::CreateAction(menu->menu(),
+			usdt ? u"USDT"_q : u"GRAM"_q,
+			std::move(callback)),
+		nullptr,
+		nullptr);
+	const auto overlay = Ui::CreateChild<Ui::RpWidget>(item.get());
+	overlay->setAttribute(Qt::WA_TransparentForMouseEvents);
+	item->sizeValue() | rpl::on_next([=](QSize size) {
+		overlay->resize(size);
+	}, overlay->lifetime());
+	const auto side = style::ConvertScale(26);
+	const auto icon = overlay->lifetime().make_state<std::unique_ptr<Lottie::Icon>>(
+		Lottie::MakeIcon({
+			.name = usdt ? u"usdt_gem"_q : u"gram"_q,
+			.sizeOverride = { side, side },
+			.frame = -1,
+		}));
+	overlay->paintRequest() | rpl::on_next([=] {
+		auto p = Painter(overlay);
+		const auto x = (st::menuWithIcons.itemPadding.left() - side) / 2;
+		(*icon)->paint(p, x, (overlay->height() - side) / 2);
+		if (selected) {
+			const auto &check = st::menuIconSelect;
+			check.paint(p, overlay->width() - check.width() - style::ConvertScale(10),
+				(overlay->height() - check.height()) / 2, overlay->width());
+		}
+	}, overlay->lifetime());
+	overlay->show();
+	menu->addAction(std::move(item));
+}
+
+bool AddUsdtMessage(
+		not_null<UserData*> user,
+		const Tokens::Activity &row,
+		const QString &peer,
+		bool justSent = false) {
+	if (!row.finalized || row.id.isEmpty() || row.peer != peer || peer.isEmpty()
+		|| row.first.master != QString::fromLatin1(Tokens::kUsdtMaster)
+		|| !row.second.amount.isEmpty() || row.first.amount.isEmpty()
+		|| row.first.amount == u"0"_q || user->session().wallet().listsGated()) {
+		return false;
+	}
+	const auto history = user->session().data().history(user);
+	for (const auto &item : history->clientSideMessages()) {
+		const auto existing = item->Get<HistoryServiceUsdtTransfer>();
+		if (existing && existing->actionId == row.id) {
+			// The history watcher can observe finality before the send box.
+			if (justSent) {
+				existing->animate = true;
+				history->owner().requestItemRepaint(item);
+			}
+			return false;
+		}
+	}
+	const auto name = user->name();
+	const auto amount = row.first.amount + u" USDT"_q;
+	const auto text = row.incoming
+		? Tokens::Localized(u"%1 sent you %2"_q, "%1 отправил(а) вам %2").arg(name, amount)
+		: Tokens::Localized(u"You sent %1 to %2"_q, "Вы отправили %1 для %2").arg(amount, name);
+	auto flags = MessageFlag::Local | MessageFlag::HasFromId;
+	if (!row.incoming) {
+		flags |= MessageFlag::Outgoing;
+	}
+	const auto item = history->makeMessage({
+		.id = history->owner().nextLocalMessageId(),
+		.flags = flags,
+		.from = row.incoming ? user->id : user->session().user()->id,
+		.date = row.date,
+	}, PreparedServiceText{ TextWithEntities{ text } });
+	item->setLocalUsdtTransfer(row.id, row.peer, row.first.amount,
+		justSent || (row.incoming && row.date >= base::unixtime::now() - 120));
+	return true;
+}
+
+void RefreshUsdtChat(not_null<UserData*> user) {
+	const auto history = user->session().data().history(user);
+	history->checkLocalMessages();
+	history->owner().notifyHistoryChangeDelayed(history);
+}
+
+struct RecipientUsdtBalance {
+	Tokens::TokenBalance token;
+	rpl::variable<bool> loaded = false;
+	crl::time started = crl::now();
+};
+
+[[nodiscard]] std::shared_ptr<RecipientUsdtBalance> LoadRecipientUsdt(
+		not_null<Main::Session*> session) {
+	const auto result = std::make_shared<RecipientUsdtBalance>();
+	Tokens::RequestBalances(session, [=](std::vector<Tokens::TokenBalance> list) {
+		if (!list.empty()) {
+			const auto &balance = list.front();
+			const auto units = balance.balanceUnits.toLongLong();
+			if (balance.meta.master == QString::fromLatin1(Tokens::kUsdtMaster)
+				&& balance.meta.decimals == 6 && units > 0
+				&& units <= std::numeric_limits<int64>::max() / 1000) {
+				result->token = std::move(list.front());
+			}
+		}
+		result->loaded = true;
+	}, false, true);
+	return result;
+}
 
 void UsdtSendBox(
 		not_null<Ui::GenericBox*> box,
 		std::shared_ptr<Main::SessionShow> show,
-		Tokens::TokenBalance balance,
+		std::shared_ptr<RecipientUsdtBalance> funds,
 		QString address,
 		not_null<UserData*> user,
 		Fn<void()> openProfile,
@@ -7660,6 +7771,7 @@ void UsdtSendBox(
 		uint64 queryId = 0;
 		int revision = 0;
 		int attempts = 0;
+		int64 maximum = 0;
 		rpl::variable<bool> busy = false;
 		bool finished = false;
 	};
@@ -7669,10 +7781,10 @@ void UsdtSendBox(
 	const auto preview = wallet->createPreviewOwner(box->lifetime());
 	const auto weak = base::make_weak(box.get());
 	const auto current = [=] {
-		return weak && valid() && wallet->addressFriendly(true) == balance.ownerAddress
+		return weak && valid() && wallet->addressFriendly(true) == funds->token.ownerAddress
 			&& wallet->presenceCurrent() == Presence::Ready;
 	};
-	const auto maximum = balance.balanceUnits.toLongLong();
+	const auto peer = Tokens::NormalizeAddress(address);
 	const auto format = [](int64 nano) {
 		return Ui::FormatTonAmount(nano, Ui::TonFormatFlag::Simple).full;
 	};
@@ -7710,8 +7822,8 @@ void UsdtSendBox(
 			}
 			state->menu = base::make_unique_q<Ui::PopupMenu>(box, st::popupMenuWithIcons);
 			const auto raw = state->menu.get();
-			raw->addAction(u"GRAM"_q, crl::guard(box, [=] { box->closeBox(); }));
-			raw->addAction(u"USDT"_q, [] {}, &st::menuIconSelect);
+			AddAssetAction(raw, false, false, crl::guard(box, [=] { box->closeBox(); }));
+			AddAssetAction(raw, true, true, [] {});
 			const auto scope = WindowPaletteScope(raw);
 			raw->popup(QCursor::pos());
 		},
@@ -7726,12 +7838,10 @@ void UsdtSendBox(
 	};
 	const auto max = line();
 	const auto status = line();
-	const auto full = format(maximum * 1000);
-	max->setMarkedText(Ui::Text::Link(
-		Tokens::Localized(u"Balance: "_q, "Баланс: ") + full + u" USDT"_q));
+	max->setText(Tokens::Localized(u"Balance: … USDT"_q, "Баланс: … USDT"));
 	max->overrideLinkClickHandler([=] {
-		if (!state->busy.current()) {
-			field->setText(full);
+		if (!state->busy.current() && state->maximum > 0 && current()) {
+			field->setText(format(state->maximum * 1000));
 			field->setFocusFast();
 		}
 	});
@@ -7747,31 +7857,44 @@ void UsdtSendBox(
 	const auto error = Tokens::Localized(
 		u"Check recipient and balance."_q, "Проверьте получателя и баланс.");
 	state->poll.setCallback([=] {
-		if (++state->attempts > 15 || wallet->addressFriendly(true) != balance.ownerAddress) {
+		if (++state->attempts > 17 || wallet->addressFriendly(true) != funds->token.ownerAddress) {
 			state->poll.cancel();
 			status->setText(unknown);
 			return;
 		}
+		state->poll.callOnce(state->attempts == 1 ? 1100
+			: state->attempts == 2 ? 1800 : 3000);
 		Tokens::RequestActivity(session, crl::guard(box, [=](std::vector<Tokens::Activity> rows) {
-			if (state->finished || wallet->addressFriendly(true) != balance.ownerAddress) {
+			if (state->finished || wallet->addressFriendly(true) != funds->token.ownerAddress) {
 				return;
 			}
 			for (const auto &row : rows) {
 				if (row.finalized && !row.incoming && row.second.amount.isEmpty()
-					&& row.first.master == balance.meta.master
-					&& row.peer == Tokens::NormalizeAddress(address)
+					&& row.first.master == funds->token.meta.master
+					&& row.peer == peer
 					&& row.queryId == QString::number(state->queryId)
 					&& row.rawUnits == QString::number(state->units.current())) {
 					state->finished = true;
 					state->poll.cancel();
-					const auto name = user->name();
+					// Let the wallet close and the chat activate before the
+					// receipt can start its clock. Keep finality checks above.
+					crl::on_main(session, [user, row, peer, wallet, funds] {
+						if (wallet->addressFriendly(true) == funds->token.ownerAddress
+							&& AddUsdtMessage(user, row, peer, true)) {
+							RefreshUsdtChat(user);
+						}
+					});
+					const auto window = MakeChatShow(show, true)->resolveWindow();
 					box->closeBox();
 					sent();
-					ShowActivityReceipt(show, row, name, address);
+					if (window) {
+						window->showPeerHistory(user->id);
+						window->window().activate();
+					}
 					return;
 				}
 			}
-		}));
+		}), true);
 	});
 	const auto ready = [=] {
 		return !state->busy.current() && current() && state->prepared
@@ -7782,9 +7905,11 @@ void UsdtSendBox(
 			return;
 		}
 		state->busy = true;
+		status->setText(Tokens::Localized(u"Sending…"_q, "Отправка…"));
 		inner->QWidget::setEnabled(false);
 		const auto reset = [=](SendError reason) {
 			inner->QWidget::setEnabled(true);
+			status->setText(QString());
 			if (reason != SendError::None) {
 				show->showToast(SendErrorText(reason, TransferMinNanos(session)));
 				state->prepared.reset();
@@ -7811,7 +7936,7 @@ void UsdtSendBox(
 						if (result.error == SendError::SubmissionUnknown
 							|| result.error == SendError::None) {
 							status->setText(result.signedBoc.isEmpty() ? unknown : pending);
-							state->poll.callEach(3000);
+							state->poll.callOnce(450);
 						} else {
 							reset(result.error);
 						}
@@ -7824,6 +7949,7 @@ void UsdtSendBox(
 	};
 	const auto button = box->addButton(
 		BusyFooterLabel(tr::lng_send_button(), state->busy.value()), submit).data();
+	AddBusyFooterSpinner(button, state->busy.value());
 	state->busy.value() | rpl::on_next([=](bool busy) {
 		SetButtonDisabledLook(button, busy || !ready());
 	}, button->lifetime());
@@ -7834,7 +7960,7 @@ void UsdtSendBox(
 		const auto revision = state->revision;
 		state->queryId = QRandomGenerator::system()->generate64();
 		state->operationId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
-		const auto transfer = BuildUsdtTransfer(balance, address,
+		const auto transfer = BuildUsdtTransfer(funds->token, address,
 			state->units.current(), state->queryId, state->operationId);
 		if (!transfer || transfer->totalNano != 100'000'000) {
 			status->setText(error);
@@ -7850,8 +7976,7 @@ void UsdtSendBox(
 				status->setText(why.isEmpty() ? error : why);
 				return;
 			}
-			status->setText(Tokens::Localized(u"Gas + fee ≈ "_q, "Газ и комиссия ≈ ")
-				+ format(transfer->totalNano + result.feeNano) + u" GRAM"_q);
+			status->setText(QString());
 			state->prepared = std::move(result.prepared);
 			SetButtonDisabledLook(button, !ready());
 		}));
@@ -7862,50 +7987,39 @@ void UsdtSendBox(
 		}
 		++state->revision;
 		state->debounce.cancel();
+		wallet->cancelFeeEstimate(preview);
 		state->prepared.reset();
 		SetButtonDisabledLook(button, true);
 		const auto units = read();
 		state->units = units;
-		if (units > maximum) {
+		if (!funds->loaded.current() || !state->maximum) {
+			status->setText(QString());
+		} else if (units > state->maximum) {
 			status->setText(Tokens::Localized(u"Insufficient USDT"_q, "Недостаточно USDT"));
 		} else if (wallet->balanceNano() <= 100'000'000) {
 			status->setText(Tokens::Localized(u"Need 0.1 GRAM + fee"_q, "Нужно 0,1 GRAM и комиссия"));
 		} else if (units > 0 && current()) {
-			status->setText(Tokens::Localized(u"Estimating fee…"_q, "Расчёт комиссии…"));
-			state->debounce.callOnce(180);
+			status->setText(QString());
+			state->debounce.callOnce(80);
 		} else {
 			status->setText(units ? error : QString());
 		}
 	};
 	field->changes() | rpl::on_next(update, field->lifetime());
-	update();
+	funds->loaded.value() | rpl::on_next([=](bool loaded) {
+		if (loaded && current()) {
+			state->maximum = funds->token.balanceUnits.toLongLong();
+			max->setMarkedText(Ui::Text::Link(
+				Tokens::Localized(u"Balance: "_q, "Баланс: ")
+				+ format(state->maximum * 1000) + u" USDT"_q));
+		} else if (loaded) {
+			max->setText(Tokens::Localized(
+				u"USDT balance unavailable"_q, "Баланс USDT недоступен"));
+		}
+		update();
+	}, box->lifetime());
 	box->setFocusCallback([=] { field->setFocusFast(); });
 }
-
-void ShowRecipientUsdt(
-		std::shared_ptr<Main::SessionShow> show,
-		QString address,
-		not_null<UserData*> user,
-		Fn<void()> openProfile,
-		Fn<bool()> valid,
-		Fn<void()> sent) {
-	Tokens::RequestBalances(&show->session(), [=](std::vector<Tokens::TokenBalance> list) {
-		if (!valid()) {
-			return;
-		}
-		for (const auto &balance : list) {
-			if (balance.meta.master == QString::fromLatin1(Tokens::kUsdtMaster)
-				&& balance.meta.decimals == 6 && balance.balanceUnits.toLongLong() > 0
-				&& balance.balanceUnits.toLongLong() <= std::numeric_limits<int64>::max() / 1000) {
-				show->showBox(Box(UsdtSendBox, show, balance, address,
-					user, openProfile, valid, sent), Ui::LayerOption::KeepOther);
-				return;
-			}
-		}
-		show->showToast(Tokens::Localized(u"USDT balance unavailable"_q, "Баланс USDT недоступен"));
-	}, false);
-}
-
 
 void WalletSendBox(
 		not_null<Ui::GenericBox*> box,
@@ -8324,20 +8438,26 @@ void WalletSendBox(
 				state->menu = base::make_unique_q<Ui::PopupMenu>(
 					box, st::popupMenuWithIcons);
 				const auto raw = state->menu.get();
-				raw->addAction(u"GRAM"_q, [] {}, &st::menuIconSelect);
-				raw->addAction(u"USDT"_q, crl::guard(box, [=] {
+				const auto funds = LoadRecipientUsdt(session);
+				AddAssetAction(raw, false, true, [] {});
+				AddAssetAction(raw, true, false, crl::guard(box, [=] {
 					if (!originValid() || !state->flow) {
 						return;
 					}
 					const auto address = state->flow->displayForm;
-					ShowRecipientUsdt(show, address, user, openProfile, [=] {
+					const auto balance = (crl::now() - funds->started < 5000)
+						? funds
+						: LoadRecipientUsdt(session);
+					const auto valid = [=] {
 						return weak && originValid() && state->flow
 							&& !draft->preparing.current() && !state->sending.current()
 							&& state->flow->displayForm == address;
-					}, crl::guard(box, [=] {
-						discardOrigin();
-						box->closeBox();
-					}));
+					};
+					show->showBox(Box(UsdtSendBox, show, balance, address, user,
+						openProfile, Fn<bool()>(valid), Fn<void()>(crl::guard(box, [=] {
+							discardOrigin();
+							box->closeBox();
+						}))), Ui::LayerOption::KeepOther);
 				}));
 				const auto scope = WindowPaletteScope(raw);
 				raw->popup(QCursor::pos());
@@ -14562,7 +14682,6 @@ void SetupUsdtReceipt(
 		.fraction = dot < 0 ? QString() : value.mid(dot),
 		.ticker = u"USDT"_q,
 	});
-	const auto address = action.peer;
 	const auto fallback = QImage(u":/animations/usdt-gem.png"_q);
 	state->timer.setCallback([=] {
 		if (crl::now() - state->start >= 2050) {
@@ -14575,7 +14694,7 @@ void SetupUsdtReceipt(
 			state->start = crl::now();
 			if (!anim::Disabled()) {
 				state->stars = HistoryView::MakeTransferStars();
-				state->timer.callEach(16);
+				state->timer.callEach(33);
 			}
 		}
 		const auto elapsed = anim::Disabled()
@@ -14655,15 +14774,8 @@ void SetupUsdtReceipt(
 		}
 		p.setFont(st::walletCardNameFont);
 		p.setPen(QColor(193, 255, 245));
-		p.drawText(QRect(0, h * 62 / 100, w, h / 7), Qt::AlignCenter,
+		p.drawText(QRect(0, h * 69 / 100, w, h / 7), Qt::AlignCenter,
 			st::walletCardNameFont->elided(name.toUpper(), w - 24));
-		p.setPen(QColor(0, 70, 67));
-		const auto font = st::walletDetailsCollectionLabel.style.font->monospace();
-		p.setFont(font);
-		const auto split = address.size() / 2;
-		p.drawText(QRect(0, h * 75 / 100, w, h / 5), Qt::AlignCenter,
-			font->elided(address.left(split), w - 12) + u"\n"_q
-			+ font->elided(address.mid(split), w - 12));
 		if (elapsed < 1100) {
 			const auto x = (w * 2.) * elapsed / 1100. - w / 2.;
 			auto shine = QLinearGradient(x - w / 4., h, x, 0);
@@ -15166,7 +15278,11 @@ void Content::setupContent() {
 						text += u"\n\n+"_q + second.amount + u" "_q + second.symbol
 							+ u"\n"_q + second.master;
 					} else {
-						text += u"\n\n"_q + action.peer;
+						if (first.master != QString::fromLatin1(Tokens::kUsdtMaster)) {
+							text += u"\n\n"_q + action.peer;
+						} else {
+							text = content.date;
+						}
 					}
 					const auto label = content.subtitle;
 					place->rows.push_back({
@@ -17107,25 +17223,21 @@ void WatchUsdtTransfers(
 		return;
 	}
 	const auto session = &user->session();
-	struct Watch {
-		base::Timer refresh;
-		base::Timer followup;
-		QPointer<Ui::RpWidget> card;
-	};
-	const auto watch = std::make_shared<Watch>();
-	const auto weak = std::weak_ptr<Watch>(watch);
-	lifetime.add([=] {
-		watch->refresh.cancel();
-		watch->followup.cancel();
-		if (watch->card) {
-			watch->card->hide();
-			watch->card->deleteLater();
-		}
-	});
 	const auto parent = QPointer<QWidget>(viewport.get());
-	const auto update = [=] {
-		if (!parent || !parent->isVisible() || !user->gramAddress()
-			|| user->gramAddress()->isEmpty() || session->wallet().listsGated()) {
+	const auto timer = lifetime.make_state<base::Timer>();
+	const auto token = std::make_shared<bool>(true);
+	lifetime.add([=] { *token = false; });
+	timer->setCallback([=] {
+		if (!parent || !parent->isVisible() || session->wallet().listsGated()
+			|| session->wallet().addressFriendly(true).isEmpty()) {
+			return;
+		}
+		if (!user->gramAddress()) {
+			session->wallet().userAddresses().resolve({ peerToUser(user->id) }, [=] {
+				if (*token && user->gramAddress()) {
+					timer->callOnce(1);
+				}
+			});
 			return;
 		}
 		const auto peer = Tokens::NormalizeAddress(*user->gramAddress());
@@ -17133,51 +17245,28 @@ void WatchUsdtTransfers(
 			return;
 		}
 		Tokens::RequestActivity(session, [=](std::vector<Tokens::Activity> rows) {
-			const auto active = weak.lock();
-			if (!active || !parent || !parent->isVisible()
-				|| !user->gramAddress()
-				|| Tokens::NormalizeAddress(*user->gramAddress()) != peer
-				|| session->wallet().listsGated()) {
+			if (!*token || !user->gramAddress()
+				|| Tokens::NormalizeAddress(*user->gramAddress()) != peer) {
 				return;
 			}
-			for (const auto &row : rows) {
-				if (row.peer != peer || !row.second.amount.isEmpty()
-					|| row.first.master != QString::fromLatin1(Tokens::kUsdtMaster)
-					|| !row.finalized || row.first.amount == u"0"_q
-					|| row.date < base::unixtime::now() - 300) {
-					continue;
+			auto changed = false;
+			for (auto i = rows.rbegin(); i != rows.rend(); ++i) {
+				if (AddUsdtMessage(user, *i, peer)) {
+					changed = true;
 				}
-				if (!Tokens::TakeReceipt(session, row.id)) {
-					return;
-				}
-				if (active->card) {
-					active->card->hide();
-					active->card->deleteLater();
-				}
-				const auto card = Ui::CreateChild<Ui::RpWidget>(parent.data());
-				active->card = card;
-				card->setAttribute(Qt::WA_TransparentForMouseEvents);
-				card->resize(style::ConvertScale(265), style::ConvertScale(181));
-				card->move((parent->width() - card->width()) / 2,
-					std::max(0, parent->height() - card->height() - style::ConvertScale(20)));
-				SetupUsdtReceipt(card, row, user->name());
-				card->show();
-				card->raise();
-				const auto hide = card->lifetime().make_state<base::Timer>([=] {
-					card->hide();
-					card->deleteLater();
-				});
-				hide->callOnce(6500);
-				return;
+			}
+			if (changed) {
+				RefreshUsdtChat(user);
 			}
 		});
-	};
-	watch->refresh.setCallback(update);
-	watch->followup.setCallback(update);
-	watch->refresh.callOnce(750);
+	});
+	session->wallet().listsGatedValue() | rpl::on_next([=](bool gated) {
+		if (!gated) {
+			timer->callOnce(450);
+		}
+	}, lifetime);
 	session->wallet().historyUpdates() | rpl::on_next([=] {
-		watch->refresh.callOnce(2400);
-		watch->followup.callOnce(11500);
+		timer->callOnce(1800);
 	}, lifetime);
 }
 

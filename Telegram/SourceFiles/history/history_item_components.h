@@ -884,6 +884,14 @@ struct HistoryServicePaymentRefund
 	uint64 amount = 0;
 };
 
+struct HistoryServiceUsdtTransfer
+: RuntimeComponent<HistoryServiceUsdtTransfer, HistoryItem> {
+	QString actionId;
+	QString peerAddress;
+	QString amount;
+	bool animate = false;
+};
+
 struct HistoryServiceGramTransfer
 : RuntimeComponent<HistoryServiceGramTransfer, HistoryItem> {
 	[[nodiscard]] QString commentText() const;

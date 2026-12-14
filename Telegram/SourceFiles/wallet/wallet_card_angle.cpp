@@ -116,8 +116,8 @@ float64 CardAngle::value(crl::time now) const {
 	return _from + (_to - _from) * FollowEase(progress(now), _ramp);
 }
 
-CardBackground &CardAngle::background() {
-	return _background;
+CardBackground &CardAngle::background(bool usdt) {
+	return usdt ? _usdtBackground : _background;
 }
 
 void CardAngle::follow(bool repaint, bool immediate) {
@@ -259,6 +259,7 @@ void CardAngle::stopTracking() {
 	_tracking.destroy();
 	_cards.clear();
 	_background.clear();
+	_usdtBackground.clear();
 	_window = nullptr;
 	_cursor = std::nullopt;
 	_stopScheduled = false;

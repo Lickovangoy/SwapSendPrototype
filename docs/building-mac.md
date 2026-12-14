@@ -21,7 +21,7 @@ Go to ***BuildPath*** and run
 
     sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
-    git clone --recursive https://github.com/Lickovangoy/JettonsPrototype.git tdesktop
+    git clone --recursive https://github.com/Lickovangoy/SwapSendPrototype.git tdesktop
     ./tdesktop/Telegram/build/prepare/mac.sh
 
 ### Building the project

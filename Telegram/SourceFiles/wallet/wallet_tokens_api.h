@@ -106,7 +106,8 @@ void RequestTokenImage(
 void RequestBalances(
 	not_null<Main::Session*> session,
 	Fn<void(std::vector<TokenBalance>)> done,
-	bool needPrices = true);
+	bool needPrices = true,
+	bool usdtOnly = false);
 
 // Search over all TON jettons with pools (gramcore): ticker with or
 // without '$', part of the name, or an address. Exact ticker first,

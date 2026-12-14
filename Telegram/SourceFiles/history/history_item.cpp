@@ -1155,6 +1155,20 @@ void HistoryItem::updateDependencyItem() {
 	}
 }
 
+void HistoryItem::setLocalUsdtTransfer(
+		QString actionId,
+		QString peerAddress,
+		QString amount,
+		bool animate) {
+	Expects(isLocal() && IsClientMsgId(id));
+	AddComponents(HistoryServiceUsdtTransfer::Bit());
+	const auto transfer = Get<HistoryServiceUsdtTransfer>();
+	transfer->peerAddress = std::move(peerAddress);
+	transfer->actionId = std::move(actionId);
+	transfer->amount = std::move(amount);
+	transfer->animate = animate;
+}
+
 void HistoryItem::updateDependentServiceText() {
 	if (Has<HistoryServicePinned>()) {
 		updateServiceText(preparePinnedText());

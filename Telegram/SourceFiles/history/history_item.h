@@ -188,6 +188,11 @@ public:
 	void dependencyItemRemoved(not_null<HistoryItem*> dependency);
 	void dependencyStoryRemoved(not_null<Data::Story*> dependency);
 	void updateDependencyItem();
+	void setLocalUsdtTransfer(
+		QString actionId,
+		QString peerAddress,
+		QString amount,
+		bool animate);
 	void updateDependentServiceText();
 	[[nodiscard]] bool notificationReady() const;
 	[[nodiscard]] PeerData *specialNotificationPeer() const;

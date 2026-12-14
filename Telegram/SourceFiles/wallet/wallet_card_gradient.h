@@ -19,7 +19,7 @@ namespace Wallet {
 class CardBackground final {
 public:
 	// Degrees clockwise; one render serves every card it has drawn since.
-	void paint(QPainter &p, const QRect &card, float64 angle);
+	void paint(QPainter &p, const QRect &card, float64 angle, bool usdt = false);
 	void setTint(std::optional<CardTint> tint);
 	void clear();
 
@@ -30,6 +30,7 @@ private:
 	std::optional<CardTint> _tint;
 	std::vector<QRgb> _tintRamp;
 	float64 _angle = 0.;
+	bool _usdt = false;
 	int _ratio = 0;
 
 };

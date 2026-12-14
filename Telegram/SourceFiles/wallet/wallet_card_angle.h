@@ -30,7 +30,7 @@ public:
 	void forget(not_null<const void*> card);
 
 	[[nodiscard]] float64 value(crl::time now) const;
-	[[nodiscard]] CardBackground &background();
+	[[nodiscard]] CardBackground &background(bool usdt = false);
 
 private:
 	struct Card {
@@ -58,6 +58,7 @@ private:
 	QPointer<QWidget> _window;
 	std::optional<float64> _cursor;
 	Ui::Animations::Basic _animation;
+	CardBackground _usdtBackground;
 	CardBackground _background;
 	float64 _from = 0.;
 	float64 _to = 0.;

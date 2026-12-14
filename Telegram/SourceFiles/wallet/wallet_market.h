@@ -44,13 +44,10 @@ struct Activity {
 	friend bool operator==(const Activity &, const Activity &) = default;
 };
 
-[[nodiscard]] bool TakeReceipt(
-	not_null<Main::Session*> session,
-	const QString &id);
-
 void RequestActivity(
 		not_null<Main::Session*> session,
-		Fn<void(std::vector<Activity>)> done);
+		Fn<void(std::vector<Activity>)> done,
+	bool fresh = false);
 
 // "1 234.56", "0.000034", "12.4K" style amounts for rows.
 [[nodiscard]] QString FormatTokenAmount(double value);
